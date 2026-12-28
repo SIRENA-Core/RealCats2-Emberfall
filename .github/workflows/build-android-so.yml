@@ -1,0 +1,127 @@
+name: Build Android SO
+
+on:
+  workflow_dispatch:
+    inputs:
+      ocs2_ref:
+        description: ocs2 git ref (branch, tag, or commit SHA)
+        required: false
+        default: main
+        type: string
+  schedule:
+    - cron: "0 18 * * *"
+  repository_dispatch:
+    types: [build-so]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-so-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OCS2_REPOSITORY: SIRENA-Core/ocs2
+  RUST_VERSION: "1.99.0"
+  ANDROID_API_LEVEL: "26"
+  ANDROID_ABI: arm64-v8a
+  RUST_TARGET: aarch64-linux-android
+
+jobs:
+  build-android-so:
+    name: Build libcs2_player_android.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check repository secret
+        env:
+          OCS2_TOKEN: ${{ secrets.OCS2_TOKEN }}
+        run: |
+          if [ -z "$OCS2_TOKEN" ]; then
+            echo "::error::Missing repository secret OCS2_TOKEN (fine-grained PAT with read-only Contents access to SIRENA-Core/ocs2)"
+            exit 1
+          fi
+
+      - name: Checkout ocs2
+        uses: actions/checkout@v7
+        with:
+          repository: SIRENA-Core/ocs2
+          ref: ${{ github.event.inputs.ocs2_ref || github.event.client_payload.ref || 'main' }}
+          token: ${{ secrets.OCS2_TOKEN }}
+          persist-credentials: false
+          path: ocs2
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$RUST_TARGET"
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Set up Android NDK
+        run: |
+          set -euo pipefail
+          NDK_VERSION=$(tr -d '\r\n' < ocs2/platform/android/ndk-version.txt)
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="$SDK_ROOT/ndk/$NDK_VERSION"
+          if [ ! -f "$NDK_DIR/source.properties" ]; then
+            SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$SDKMGR" ]; then
+              SDKMGR=$(command -v sdkmanager)
+            fi
+            test -x "$SDKMGR"
+            set +o pipefail
+            yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --install "ndk;$NDK_VERSION" >/dev/null
+            set -o pipefail
+          fi
+          ACTUAL_NDK=$(sed -n 's/^Pkg\.Revision *= *//p' "$NDK_DIR/source.properties" | tr -d '\r')
+          echo "NDK: $NDK_DIR (revision $ACTUAL_NDK)"
+          test "$ACTUAL_NDK" = "$NDK_VERSION"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "ANDROID_NDK_HOME=$NDK_DIR"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release shared library
+        working-directory: ocs2
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cargo ndk -t "$ANDROID_ABI" -P "$ANDROID_API_LEVEL" --link-libcxx-shared \
+            -o "$GITHUB_WORKSPACE/dist" \
+            build --release -p cs2-player-android --locked
+
+      - name: Verify and collect artifacts
+        run: |
+          set -euo pipefail
+          NDK_PREBUILT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          OUT="$GITHUB_WORKSPACE/dist/$ANDROID_ABI"
+          SO="$OUT/libcs2_player_android.so"
+          test -f "$SO"
+          "$NDK_PREBUILT/bin/llvm-readelf" -d "$SO" | grep -q 'libc++_shared.so'
+          "$NDK_PREBUILT/bin/llvm-nm" -D --defined-only "$SO" | grep -q 'ANativeActivity_onCreate'
+          cp "$NDK_PREBUILT/sysroot/usr/lib/$RUST_TARGET/libc++_shared.so" "$OUT/"
+          {
+            echo "ocs2_repository: $OCS2_REPOSITORY"
+            echo "ocs2_commit: $(git -C ocs2 rev-parse HEAD)"
+            echo "rust: $(rustc --version)"
+            echo "cargo_ndk: $(cargo ndk --version)"
+            echo "ndk: $(tr -d '\r\n' < ocs2/platform/android/ndk-version.txt)"
+            echo "target: $RUST_TARGET ($ANDROID_ABI), API $ANDROID_API_LEVEL, release"
+          } > "$OUT/BUILD_INFO.txt"
+          (cd "$OUT" && sha256sum libcs2_player_android.so libc++_shared.so > SHA256SUMS)
+          ls -l "$OUT"
+          cat "$OUT/SHA256SUMS"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: cs2-player-android-${{ env.ANDROID_ABI }}
+          path: dist/${{ env.ANDROID_ABI }}/
+          if-no-files-found: error
+          retention-days: 30
