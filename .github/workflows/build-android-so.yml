@@ -18,7 +18,8 @@ permissions:
 
 concurrency:
   group: build-android-so-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel an in-flight publish job (which could leave a tag/half-published Release).
+  cancel-in-progress: false
 
 env:
   OCS2_REPOSITORY: SIRENA-Core/ocs2
@@ -102,21 +103,116 @@ jobs:
           NDK_PREBUILT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           OUT="$GITHUB_WORKSPACE/dist/$ANDROID_ABI"
           SO="$OUT/libcs2_player_android.so"
+          LIBCXX="$OUT/libc++_shared.so"
           test -f "$SO"
-          "$NDK_PREBUILT/bin/llvm-readelf" -d "$SO" | grep -q 'libc++_shared.so'
-          "$NDK_PREBUILT/bin/llvm-nm" -D --defined-only "$SO" | grep -q 'ANativeActivity_onCreate'
-          cp "$NDK_PREBUILT/sysroot/usr/lib/$RUST_TARGET/libc++_shared.so" "$OUT/"
+
+          # Engine must declare a NEEDED entry for libc++_shared.so.
+          if ! "$NDK_PREBUILT/bin/llvm-readelf" -d "$SO" | grep -E '\(NEEDED\)' | grep -Fq 'libc++_shared.so'; then
+            echo "::error::$SO does not declare NEEDED libc++_shared.so"
+            exit 1
+          fi
+
+          # Engine must export both dynamic entry symbols.
+          SYMBOLS="$("$NDK_PREBUILT/bin/llvm-nm" -D --defined-only "$SO" | awk '{print $NF}')"
+          for sym in ANativeActivity_onCreate android_main; do
+            if ! printf '%s\n' "$SYMBOLS" | grep -qx "$sym"; then
+              echo "::error::$SO is missing exported dynamic symbol $sym"
+              exit 1
+            fi
+          done
+
+          cp "$NDK_PREBUILT/sysroot/usr/lib/$RUST_TARGET/libc++_shared.so" "$LIBCXX"
+          test -f "$LIBCXX"
+
+          # Both libraries must be compatible with 16 KB page sizes (every LOAD Align >= 0x4000).
+          check_16kb_load_alignment() {
+            local lib="$1"
+            local bad
+            bad="$("$NDK_PREBUILT/bin/llvm-readelf" -l --wide "$lib" | awk '
+              $1 == "LOAD" {
+                n++
+                align = tolower($NF)
+                if (align ~ /^0x/) {
+                  sub(/^0x/, "", align)
+                  sub(/^0+/, "", align)
+                  if (align == "") align = "0"
+                  ok = (length(align) > 4) || (length(align) == 4 && align >= "4000")
+                } else {
+                  value = 0
+                  for (i = 1; i <= length(align); i++) {
+                    value = value * 10 + substr(align, i, 1)
+                  }
+                  ok = value >= 16384
+                }
+                if (!ok) print $0
+              }
+              END {
+                if (n == 0) print "__NO_LOAD_SEGMENT__"
+              }
+            ')"
+            if [ -n "$bad" ]; then
+              echo "::error::$lib has ELF LOAD segment(s) below 16 KB page alignment (Align < 0x4000):"
+              printf '%s\n' "$bad"
+              echo "::error::Adjust Android link/build parameters for 16 KB page alignment (for example 16 KB NDK default or linker max-page-size=16384), regenerate the library, and re-run."
+              exit 1
+            fi
+          }
+          check_16kb_load_alignment "$SO"
+          check_16kb_load_alignment "$LIBCXX"
+
+          OCS2_COMMIT="$(git -C ocs2 rev-parse HEAD)"
+          if ! [[ "$OCS2_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Resolved ocs2 commit '$OCS2_COMMIT' is not a 40-char lowercase hex SHA"
+            exit 1
+          fi
+          TAG="native-arm64-${OCS2_COMMIT:0:7}-${GITHUB_RUN_NUMBER}"
+          if ! [[ "$TAG" =~ ^native-arm64-[0-9a-f]{7}-[0-9]+$ ]]; then
+            echo "::error::Generated release tag '$TAG' does not match native-arm64-<7 hex>-<run number>"
+            exit 1
+          fi
+
           {
             echo "ocs2_repository: $OCS2_REPOSITORY"
-            echo "ocs2_commit: $(git -C ocs2 rev-parse HEAD)"
+            echo "ocs2_commit: $OCS2_COMMIT"
             echo "rust: $(rustc --version)"
             echo "cargo_ndk: $(cargo ndk --version)"
             echo "ndk: $(tr -d '\r\n' < ocs2/platform/android/ndk-version.txt)"
             echo "target: $RUST_TARGET ($ANDROID_ABI), API $ANDROID_API_LEVEL, release"
+            echo "tag: $TAG"
+            echo "run: $GITHUB_RUN_NUMBER"
           } > "$OUT/BUILD_INFO.txt"
           (cd "$OUT" && sha256sum libcs2_player_android.so libc++_shared.so > SHA256SUMS)
+
+          INFO_COMMIT="$(sed -n 's/^ocs2_commit: //p' "$OUT/BUILD_INFO.txt")"
+          if [ "$INFO_COMMIT" != "$OCS2_COMMIT" ] || ! [[ "$INFO_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::BUILD_INFO.txt ocs2_commit '$INFO_COMMIT' does not match git HEAD '$OCS2_COMMIT'"
+            exit 1
+          fi
+
+          if [ "$(wc -l < "$OUT/SHA256SUMS")" -ne 2 ]; then
+            echo "::error::SHA256SUMS must contain exactly two lines"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9a-f]{64}  libcs2_player_android\.so$' "$OUT/SHA256SUMS"; then
+            echo "::error::SHA256SUMS missing valid entry for libcs2_player_android.so"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9a-f]{64}  libc[+][+]_shared\.so$' "$OUT/SHA256SUMS"; then
+            echo "::error::SHA256SUMS missing valid entry for libc++_shared.so"
+            exit 1
+          fi
+          (cd "$OUT" && sha256sum -c SHA256SUMS)
+
+          EXPECTED_FILES="$(printf '%s\n' BUILD_INFO.txt SHA256SUMS libcs2_player_android.so libc++_shared.so | LC_ALL=C sort)"
+          ACTUAL_FILES="$(find "$OUT" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          if [ "$ACTUAL_FILES" != "$EXPECTED_FILES" ]; then
+            echo "::error::dist directory must contain exactly the 4 release files:"
+            printf '%s\n' "$ACTUAL_FILES"
+            exit 1
+          fi
           ls -l "$OUT"
           cat "$OUT/SHA256SUMS"
+          cat "$OUT/BUILD_INFO.txt"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -125,3 +221,210 @@ jobs:
           path: dist/${{ env.ANDROID_ABI }}/
           if-no-files-found: error
           retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-android-so
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Decide whether to publish
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_OCS2_REF: ${{ github.event.inputs.ocs2_ref }}
+          CLIENT_PAYLOAD_REF: ${{ github.event.client_payload.ref }}
+          WORKFLOW_BRANCH_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            schedule|repository_dispatch|workflow_dispatch) ;;
+            *)
+              echo "Event '$EVENT_NAME' is not allowed to publish releases; artifacts only."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          if [ "$WORKFLOW_BRANCH_REF" != "refs/heads/main" ]; then
+            echo "Workflow ref '$WORKFLOW_BRANCH_REF' is not refs/heads/main: artifacts were built and uploaded, but no GitHub Release is created."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          REQUESTED_REF="$INPUT_OCS2_REF"
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            REQUESTED_REF="$CLIENT_PAYLOAD_REF"
+          fi
+          if [ -n "$REQUESTED_REF" ] && [ "$REQUESTED_REF" != "main" ]; then
+            echo "Requested custom ocs2 ref '$REQUESTED_REF': artifacts were built and uploaded, but no GitHub Release is created for non-main refs."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Publishing allowed for event '$EVENT_NAME' on refs/heads/main (ocs2_ref='$REQUESTED_REF')."
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifact
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: cs2-player-android-${{ env.ANDROID_ABI }}
+          path: release-assets
+
+      - name: Verify downloaded artifacts
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          ASSETS="$GITHUB_WORKSPACE/release-assets"
+          test -d "$ASSETS"
+          EXPECTED_FILES="$(printf '%s\n' BUILD_INFO.txt SHA256SUMS libcs2_player_android.so libc++_shared.so | LC_ALL=C sort)"
+          ACTUAL_FILES="$(find "$ASSETS" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          if [ "$ACTUAL_FILES" != "$EXPECTED_FILES" ]; then
+            echo "::error::Downloaded artifact must contain exactly the 4 release files:"
+            printf '%s\n' "$ACTUAL_FILES"
+            exit 1
+          fi
+
+          if [ "$(wc -l < "$ASSETS/SHA256SUMS")" -ne 2 ]; then
+            echo "::error::Downloaded SHA256SUMS must contain exactly two lines"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9a-f]{64}  libcs2_player_android\.so$' "$ASSETS/SHA256SUMS"; then
+            echo "::error::Downloaded SHA256SUMS missing valid entry for libcs2_player_android.so"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9a-f]{64}  libc[+][+]_shared\.so$' "$ASSETS/SHA256SUMS"; then
+            echo "::error::Downloaded SHA256SUMS missing valid entry for libc++_shared.so"
+            exit 1
+          fi
+          (cd "$ASSETS" && sha256sum -c SHA256SUMS)
+
+          OCS2_COMMIT="$(sed -n 's/^ocs2_commit: //p' "$ASSETS/BUILD_INFO.txt")"
+          if ! [[ "$OCS2_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Downloaded BUILD_INFO.txt ocs2_commit '$OCS2_COMMIT' is not a 40-char lowercase hex SHA"
+            exit 1
+          fi
+          TAG="native-arm64-${OCS2_COMMIT:0:7}-${GITHUB_RUN_NUMBER}"
+          if ! [[ "$TAG" =~ ^native-arm64-[0-9a-f]{7}-[0-9]+$ ]]; then
+            echo "::error::Derived release tag '$TAG' does not match native-arm64-<7 hex>-<run number>"
+            exit 1
+          fi
+          INFO_TAG="$(sed -n 's/^tag: //p' "$ASSETS/BUILD_INFO.txt")"
+          if [ "$INFO_TAG" != "$TAG" ]; then
+            echo "::error::BUILD_INFO.txt tag '$INFO_TAG' does not match expected '$TAG'"
+            exit 1
+          fi
+
+          {
+            echo "OCS2_COMMIT=$OCS2_COMMIT"
+            echo "RELEASE_TAG=$TAG"
+          } >> "$GITHUB_ENV"
+          echo "Verified downloaded assets for tag $TAG (ocs2 commit $OCS2_COMMIT)."
+
+      - name: Check existing tag and release for idempotency
+        id: check
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          ASSETS="$GITHUB_WORKSPACE/release-assets"
+          RUN_TMP="$RUNNER_TEMP"
+          EXPECTED_FILES="$(printf '%s\n' BUILD_INFO.txt SHA256SUMS libcs2_player_android.so libc++_shared.so | LC_ALL=C sort)"
+          RELEASE_JSON="$RUN_TMP/existing-release.json"
+          RELEASE_ERR="$RUN_TMP/existing-release.err"
+          TAG_ERR="$RUN_TMP/existing-tag.err"
+
+          set +e
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RELEASE_JSON" 2> "$RELEASE_ERR"
+          API_RC=$?
+          set -e
+          if [ "$API_RC" -eq 0 ]; then
+            echo "Release $TAG already exists; verifying idempotency..."
+            IS_DRAFT="$(jq -r '.draft' "$RELEASE_JSON")"
+            IS_PRERELEASE="$(jq -r '.prerelease' "$RELEASE_JSON")"
+            if [ "$IS_DRAFT" != "false" ] || [ "$IS_PRERELEASE" != "false" ]; then
+              echo "::error::Existing release $TAG is draft=$IS_DRAFT prerelease=$IS_PRERELEASE; refusing to overwrite or reuse non-formal release."
+              exit 1
+            fi
+            EXISTING_NAMES="$(jq -r '.assets[].name' "$RELEASE_JSON" | LC_ALL=C sort)"
+            if [ "$EXISTING_NAMES" != "$EXPECTED_FILES" ]; then
+              echo "::error::Existing release $TAG asset set differs from expected 4 assets; refusing to overwrite:"
+              printf '%s\n' "$EXISTING_NAMES"
+              exit 1
+            fi
+            EXISTING_DIR="$RUN_TMP/existing-release-assets"
+            rm -rf "$EXISTING_DIR"
+            mkdir -p "$EXISTING_DIR"
+            gh release download "$TAG" --dir "$EXISTING_DIR"
+            EXISTING_FILES="$(find "$EXISTING_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+            if [ "$EXISTING_FILES" != "$EXPECTED_FILES" ]; then
+              echo "::error::Downloaded existing release $TAG asset set differs; refusing to overwrite."
+              printf '%s\n' "$EXISTING_FILES"
+              exit 1
+            fi
+            for name in BUILD_INFO.txt SHA256SUMS libc++_shared.so libcs2_player_android.so; do
+              if ! cmp -s "$ASSETS/$name" "$EXISTING_DIR/$name"; then
+                echo "::error::Existing release $TAG asset '$name' is not byte-identical to this build; refusing to overwrite existing release assets."
+                exit 1
+              fi
+            done
+            echo "Release $TAG already exists with all 4 assets byte-identical to this build; idempotent success, no overwrite performed."
+            echo "create=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! grep -q 'HTTP 404' "$RELEASE_ERR"; then
+            cat "$RELEASE_ERR" >&2
+            echo "::error::Failed to query existing release $TAG"
+            exit 1
+          fi
+
+          set +e
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > /dev/null 2> "$TAG_ERR"
+          TAG_RC=$?
+          set -e
+          if [ "$TAG_RC" -eq 0 ]; then
+            echo "::error::Tag $TAG already exists without a matching formal release; refusing to overwrite existing tag."
+            exit 1
+          fi
+          if ! grep -q 'HTTP 404' "$TAG_ERR"; then
+            cat "$TAG_ERR" >&2
+            echo "::error::Failed to query existing tag $TAG"
+            exit 1
+          fi
+          echo "No existing release or tag for $TAG; a new formal release will be created."
+          echo "create=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create formal GitHub Release
+        if: steps.gate.outputs.publish == 'true' && steps.check.outputs.create == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          ASSETS="$GITHUB_WORKSPACE/release-assets"
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Automated Android arm64-v8a native library release built from \`$OCS2_REPOSITORY\`."
+            echo
+            echo "- ocs2 commit: \`$OCS2_COMMIT\`"
+            echo "- Relay workflow commit: \`$GITHUB_SHA\`"
+            echo "- Release tag: \`$TAG\`"
+            echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "Assets: \`libcs2_player_android.so\`, \`libc++_shared.so\`, \`SHA256SUMS\`, \`BUILD_INFO.txt\`."
+          } > "$NOTES"
+          gh release create "$TAG" \
+            "$ASSETS/libcs2_player_android.so" \
+            "$ASSETS/libc++_shared.so" \
+            "$ASSETS/SHA256SUMS" \
+            "$ASSETS/BUILD_INFO.txt" \
+            --target "$GITHUB_SHA" \
+            --title "Android arm64 native ${OCS2_COMMIT:0:7} (run ${GITHUB_RUN_NUMBER})" \
+            --notes-file "$NOTES" \
+            --draft=false \
+            --prerelease=false
+          echo "Created formal GitHub Release $TAG (relay commit $GITHUB_SHA, ocs2 commit $OCS2_COMMIT)."

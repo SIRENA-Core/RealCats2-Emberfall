@@ -33,3 +33,14 @@
 | 《工口倫子シリーズVol3 人類最強性欲の嫁の姉》 | 2022-05-26 | 目标 Android 平板真机（联想 TB375FC，`--fes-boot`）：设备端 42 个 UI/剧情/EXTRA 用例全部 `fatal=false`（标题三页签配置、8 开关/14 确认位、文本/声音滑条与重置、字体选择、退出/返回、EXTRA seed 菜单/CG/SCENE/MUSIC、消息窗 log/config/auto/hide/save/qsave）；最终构建 `long1` 真实触摸 NEWGAME 长跑 `--read-skip`/`fullskip` 返回标题（`title_reentries=1`、`fatal=false`、`fes_unsupported_distinct=0`、`skip_advances=5150`，标题 EXTRA 入口解锁）；逐项修复 ISSUE-154～167（含姓名/姓名背景遮罩对齐，记录 01） | 长跑显式加速且 `--silent-audio`，非原版逐帧/听感；42 用例运行于中间构建 `55d5...`，最终构建 `5b772...` 补验 `config-system`/`config-end-yes`/`long1`；4 条警告为 `sys0.ogg`、单条窗口辅助提示、`ccm_01.hg3`、`I_h_06_999` 原数据缺件；`sys_config_text` 帧 30、`sys_config_sound` 1000/1100、EXTRA 缺帧/`attach`/回收率/重复标签与 `sys_meswnd` 按钮缺帧按警告保留；拖拽/滚轮/多指手势、未解锁 EXTRA 全量浏览与原版逐帧对照未验 |
 | 《アマカノ2+》（《2+》） | 2023-04-28 | 上游：桌面普查 2,470/2,835（按要求提前停止，36,704 句，试存 0 拒；运动场景仅重跑 115/367），桌面存读档，MuMu 主流程与基础系统，荣耀 GT Pro 真机小段（约 60 句，含口型/眨眼）；与原版 2.6.1.92 录屏对照 | 最新一轮剩 365 个场景未跑（更早一轮曾跑完 2,835/2,835，仅开发用 `Z_debug_CG_FULL` 致命）；真机动作时约 25 fps；未走完整路线结局 |
 | 《真・恋姫†英雄譚外伝 －白月の灯火－》 | 2023-12-22 | 目标 Android 平板真机：标题、環境設定 4 页签、重置确认、LOAD、ゲーム終了、web 确认、鑑賞/恋姫絵巻/楽曲夢想（调试清标志）等 UI 已验证；1920×1080 动态画布；已真机复验关闭 ISSUE-004/047；`RUN-KOIHIME-20261227-03` 以显式加速沿默认 `s_06a` 线从标题推进到终点 `s_06a_04_07` 并执行 `title` 返回标题（`title_reentries=1`、累计消息推进 9,941 次、`fatal=false`，记录 07） | 达成的是一条默认线的加速结局，非原版逐帧/时序/视听通关：`read-skip`/`fullskip`、画面重写/影片/音频等待跳过兼容参数全开，`movie ed` 等 6 段影片跳过（0 解码帧）、`--silent-audio`；已在同步 PR #20 后的构建（含 ISSUE-131 修复，`RUN-04`）重跑全程，同样到达 `s_06a_04_07` 返回标题（`title_reentries=1`、`audio_failures=0`、FES `unsupported_distinct=0`，`warnings=1` 仅 `line`）；其它路线（`s_06b`/`s_06c`/`s_06d`）与分支未覆盖；ISSUE-049 遮罩近似；`line` 常驻脚本数据未附带告警（ISSUE-130）；`bgm302` Ogg 尾页截断拒播已修复并真机复验（ISSUE-131，完整页播放、不完整尾页略过并计数）；EXTRA 回放/追加页未验 |
+
+## 编译库发布契约
+
+`.github/workflows/build-android-so.yml` 在构建与门禁通过后通过 GitHub Release 提供 Android `arm64-v8a` 编译库（以下为工作流契约，实际发布结果以 Actions 运行记录为准）：
+
+- Release tag：`native-arm64-<7 位小写 ocs2_commit>-<GITHUB_RUN_NUMBER>`（正则 `native-arm64-[0-9a-f]{7}-[0-9]+`），正式 Release（`draft=false`、`prerelease=false`），tag 指向中转仓库本次工作流 commit（`GITHUB_SHA`），构建来源 ocs2 完整 40 位 commit SHA 写入 `BUILD_INFO.txt`。
+- 固定 4 个资产：`libcs2_player_android.so`、`libc++_shared.so`、`SHA256SUMS`（仅两库的 `sha256sum` 格式行）、`BUILD_INFO.txt`（保留 `ocs2_commit` 完整 40 位提交及 rust/cargo_ndk/ndk/target/tag/run 等来源字段）。
+- 发布前门禁：导出 `ANativeActivity_onCreate` 与 `android_main`；引擎 `NEEDED` 含 `libc++_shared.so`；两库 ELF `LOAD` 段 `Align >= 0x4000`（16 KB 对齐）；`SHA256SUMS` 与实际 SHA-256 一致；`BUILD_INFO.txt` 的 `ocs2_commit` 与 checkout 的 `HEAD` 一致；产物目录恰含上述 4 个文件。
+- 发布条件：`schedule`、`repository_dispatch`（`client_payload.ref` 为空/`main`），或 `workflow_dispatch` 的 `ocs2_ref` 为空/`main`。指定其他 ref 时只构建并上传 Actions artifact，不创建 Release（避免污染 latest）。
+- 幂等/防覆盖：目标 tag 或 Release 已存在时不覆盖；仅当已有正式 Release 的 4 个资产与本次构建逐字节一致时视为幂等成功，否则显式失败（`refusing to overwrite`）。
+- 令牌：`OCS2_TOKEN` 仅用于只读 checkout 私仓 `SIRENA-Core/ocs2`，不用于发布，不写入日志或仓库文件；发布 job 仅使用内置 `github.token`，权限只授予该 job `contents: write`，顶层保持 `contents: read`。
