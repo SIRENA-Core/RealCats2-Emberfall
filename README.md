@@ -39,6 +39,7 @@
 `.github/workflows/build-android-so.yml` 在构建与门禁通过后通过 GitHub Release 提供 Android `arm64-v8a` 编译库（以下为工作流契约，实际发布结果以 Actions 运行记录为准）：
 
 - Release tag：`native-arm64-<7 位小写 ocs2_commit>-<GITHUB_RUN_NUMBER>`（正则 `native-arm64-[0-9a-f]{7}-[0-9]+`），正式 Release（`draft=false`、`prerelease=false`），tag 指向中转仓库本次工作流 commit（`GITHUB_SHA`），构建来源 ocs2 完整 40 位 commit SHA 写入 `BUILD_INFO.txt`。
+- Release 标题：语义版本号 `v<major>.<minor>.<patch>`。新建 Release 时读取最新正式 Release 标题并递增 patch，仓库尚无正式 Release 时从 `v1.0.0` 开始；若最新正式 Release 标题不符合该格式则显式失败，避免重号。原有两条正式 Release 标题已迁移为 `v1.0.0`、`v1.0.1`；tag 与资产契约保持不变。
 - 固定 4 个资产：`libcs2_player_android.so`、`libc++_shared.so`、`SHA256SUMS`（仅两库的 `sha256sum` 格式行）、`BUILD_INFO.txt`（保留 `ocs2_commit` 完整 40 位提交及 rust/cargo_ndk/ndk/target/tag/run 等来源字段）。
 - 发布前门禁：导出 `ANativeActivity_onCreate` 与 `android_main`；引擎 `NEEDED` 含 `libc++_shared.so`；两库 ELF `LOAD` 段 `Align >= 0x4000`（16 KB 对齐）；`SHA256SUMS` 与实际 SHA-256 一致；`BUILD_INFO.txt` 的 `ocs2_commit` 与 checkout 的 `HEAD` 一致；产物目录恰含上述 4 个文件。
 - 发布条件：`schedule`、`repository_dispatch`（`client_payload.ref` 为空/`main`），或 `workflow_dispatch` 的 `ocs2_ref` 为空/`main`。指定其他 ref 时只构建并上传 Actions artifact，不创建 Release（避免污染 latest）。

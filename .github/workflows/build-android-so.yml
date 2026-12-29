@@ -407,9 +407,31 @@ jobs:
           TAG="$RELEASE_TAG"
           ASSETS="$GITHUB_WORKSPACE/release-assets"
           NOTES="$RUNNER_TEMP/release-notes.md"
+          LATEST_JSON="$RUNNER_TEMP/latest-release.json"
+          LATEST_ERR="$RUNNER_TEMP/latest-release.err"
+          set +e
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$LATEST_JSON" 2> "$LATEST_ERR"
+          LATEST_RC=$?
+          set -e
+          if [ "$LATEST_RC" -ne 0 ]; then
+            if ! grep -q 'HTTP 404' "$LATEST_ERR"; then
+              cat "$LATEST_ERR" >&2
+              echo "::error::Failed to query latest release for version numbering"
+              exit 1
+            fi
+            RELEASE_NAME="v1.0.0"
+          else
+            LATEST_NAME="$(jq -r '.name // empty' "$LATEST_JSON")"
+            if ! [[ "$LATEST_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "::error::Latest release title '$LATEST_NAME' is not a semantic version (vX.Y.Z); refusing to guess the next version"
+              exit 1
+            fi
+            RELEASE_NAME="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+          fi
           {
             echo "Automated Android arm64-v8a native library release built from \`$OCS2_REPOSITORY\`."
             echo
+            echo "- Release version: \`$RELEASE_NAME\`"
             echo "- ocs2 commit: \`$OCS2_COMMIT\`"
             echo "- Relay workflow commit: \`$GITHUB_SHA\`"
             echo "- Release tag: \`$TAG\`"
@@ -423,8 +445,8 @@ jobs:
             "$ASSETS/SHA256SUMS" \
             "$ASSETS/BUILD_INFO.txt" \
             --target "$GITHUB_SHA" \
-            --title "Android arm64 native ${OCS2_COMMIT:0:7} (run ${GITHUB_RUN_NUMBER})" \
+            --title "$RELEASE_NAME" \
             --notes-file "$NOTES" \
             --draft=false \
             --prerelease=false
-          echo "Created formal GitHub Release $TAG (relay commit $GITHUB_SHA, ocs2 commit $OCS2_COMMIT)."
+          echo "Created formal GitHub Release $TAG (version $RELEASE_NAME, relay commit $GITHUB_SHA, ocs2 commit $OCS2_COMMIT)."
