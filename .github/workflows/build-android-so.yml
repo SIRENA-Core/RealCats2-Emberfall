@@ -165,12 +165,6 @@ jobs:
             echo "::error::Resolved ocs2 commit '$OCS2_COMMIT' is not a 40-char lowercase hex SHA"
             exit 1
           fi
-          TAG="native-arm64-${OCS2_COMMIT:0:7}-${GITHUB_RUN_NUMBER}"
-          if ! [[ "$TAG" =~ ^native-arm64-[0-9a-f]{7}-[0-9]+$ ]]; then
-            echo "::error::Generated release tag '$TAG' does not match native-arm64-<7 hex>-<run number>"
-            exit 1
-          fi
-
           {
             echo "ocs2_repository: $OCS2_REPOSITORY"
             echo "ocs2_commit: $OCS2_COMMIT"
@@ -178,7 +172,6 @@ jobs:
             echo "cargo_ndk: $(cargo ndk --version)"
             echo "ndk: $(tr -d '\r\n' < ocs2/platform/android/ndk-version.txt)"
             echo "target: $RUST_TARGET ($ANDROID_ABI), API $ANDROID_API_LEVEL, release"
-            echo "tag: $TAG"
             echo "run: $GITHUB_RUN_NUMBER"
           } > "$OUT/BUILD_INFO.txt"
           (cd "$OUT" && sha256sum libcs2_player_android.so libc++_shared.so > SHA256SUMS)
@@ -304,22 +297,31 @@ jobs:
             echo "::error::Downloaded BUILD_INFO.txt ocs2_commit '$OCS2_COMMIT' is not a 40-char lowercase hex SHA"
             exit 1
           fi
-          TAG="native-arm64-${OCS2_COMMIT:0:7}-${GITHUB_RUN_NUMBER}"
-          if ! [[ "$TAG" =~ ^native-arm64-[0-9a-f]{7}-[0-9]+$ ]]; then
-            echo "::error::Derived release tag '$TAG' does not match native-arm64-<7 hex>-<run number>"
-            exit 1
-          fi
-          INFO_TAG="$(sed -n 's/^tag: //p' "$ASSETS/BUILD_INFO.txt")"
-          if [ "$INFO_TAG" != "$TAG" ]; then
-            echo "::error::BUILD_INFO.txt tag '$INFO_TAG' does not match expected '$TAG'"
-            exit 1
-          fi
+          grep -Fxq "run: $GITHUB_RUN_NUMBER" "$ASSETS/BUILD_INFO.txt"
+          echo "OCS2_COMMIT=$OCS2_COMMIT" >> "$GITHUB_ENV"
 
-          {
-            echo "OCS2_COMMIT=$OCS2_COMMIT"
-            echo "RELEASE_TAG=$TAG"
-          } >> "$GITHUB_ENV"
-          echo "Verified downloaded assets for tag $TAG (ocs2 commit $OCS2_COMMIT)."
+      - name: Resolve release version
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Reuse this run's version on retries, regardless of the current Latest flag.
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          TAG="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -ers --arg run "- Workflow run: $RUN_URL" '
+              [ .[][] | select(.draft == false and .prerelease == false)
+                | select(.tag_name | test("^v(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}$")) ] as $formal
+              | [$formal[] | select((.body // "") | split("\n") | index($run)) | .tag_name] as $existing
+              | if ($existing | length) > 1 then error("Multiple releases for this run")
+                elif ($existing | length) == 1 then $existing[0]
+                elif ($formal | length) == 0 then "v1.0.0"
+                else $formal | map(.tag_name[1:] | split(".") | map(tonumber))
+                  | max | .[2] += 1 | "v" + join(".")
+                end
+            ')"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "tag: $TAG" >> "$GITHUB_WORKSPACE/release-assets/BUILD_INFO.txt"
 
       - name: Check existing tag and release for idempotency
         id: check
@@ -407,34 +409,14 @@ jobs:
           TAG="$RELEASE_TAG"
           ASSETS="$GITHUB_WORKSPACE/release-assets"
           NOTES="$RUNNER_TEMP/release-notes.md"
-          LATEST_JSON="$RUNNER_TEMP/latest-release.json"
-          LATEST_ERR="$RUNNER_TEMP/latest-release.err"
-          set +e
-          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$LATEST_JSON" 2> "$LATEST_ERR"
-          LATEST_RC=$?
-          set -e
-          if [ "$LATEST_RC" -ne 0 ]; then
-            if ! grep -q 'HTTP 404' "$LATEST_ERR"; then
-              cat "$LATEST_ERR" >&2
-              echo "::error::Failed to query latest release for version numbering"
-              exit 1
-            fi
-            RELEASE_NAME="v1.0.0"
-          else
-            LATEST_NAME="$(jq -r '.name // empty' "$LATEST_JSON")"
-            if ! [[ "$LATEST_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-              echo "::error::Latest release title '$LATEST_NAME' is not a semantic version (vX.Y.Z); refusing to guess the next version"
-              exit 1
-            fi
-            RELEASE_NAME="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
-          fi
           {
             echo "Automated Android arm64-v8a native library release built from \`$OCS2_REPOSITORY\`."
             echo
-            echo "- Release version: \`$RELEASE_NAME\`"
+            echo "- Release version: \`$TAG\`"
             echo "- ocs2 commit: \`$OCS2_COMMIT\`"
             echo "- Relay workflow commit: \`$GITHUB_SHA\`"
             echo "- Release tag: \`$TAG\`"
+            echo "- Build number: $GITHUB_RUN_NUMBER"
             echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
             echo "Assets: \`libcs2_player_android.so\`, \`libc++_shared.so\`, \`SHA256SUMS\`, \`BUILD_INFO.txt\`."
@@ -445,8 +427,9 @@ jobs:
             "$ASSETS/SHA256SUMS" \
             "$ASSETS/BUILD_INFO.txt" \
             --target "$GITHUB_SHA" \
-            --title "$RELEASE_NAME" \
+            --title "$TAG" \
             --notes-file "$NOTES" \
+            --latest \
             --draft=false \
             --prerelease=false
-          echo "Created formal GitHub Release $TAG (version $RELEASE_NAME, relay commit $GITHUB_SHA, ocs2 commit $OCS2_COMMIT)."
+          echo "Created formal GitHub Release $TAG (version $TAG, relay commit $GITHUB_SHA, ocs2 commit $OCS2_COMMIT)."
